@@ -144,6 +144,7 @@ def load_models():
         'nb_vec': None,
         'nb_model': None,
         'has_nb': False,
+        'lstm_model': None,
         'llm_available': bool(os.getenv("OPENAI_API_KEY"))
     }
     
@@ -156,11 +157,57 @@ def load_models():
         models['nb_model'] = joblib.load("models/nb_proxy.pkl")
         models['has_nb'] = True
     
+    # Rebuild LSTM from the trained weights and vocabulary.
+    lstm_weights_path = "models/lstm_sentiment.weights.h5"
+    lstm_vocab_path = "models/lstm_vocabulary.csv"
+
+    if os.path.exists(lstm_weights_path) and os.path.exists(lstm_vocab_path):
+        try:
+            import tensorflow as tf
+
+            vocabulary = pd.read_csv(
+                lstm_vocab_path, header=None, keep_default_na=False,
+                skip_blank_lines=False
+            ).iloc[:, 0].astype(str).tolist()
+
+            vectorizer = tf.keras.layers.TextVectorization(
+                max_tokens=20000,
+                output_mode="int",
+                output_sequence_length=250
+            )
+            vectorizer.set_vocabulary(vocabulary)
+
+            lstm_model = tf.keras.Sequential([
+                tf.keras.Input(shape=(), dtype=tf.string),
+                vectorizer,
+                tf.keras.layers.Embedding(
+                    input_dim=20000, output_dim=128, mask_zero=True
+                ),
+                tf.keras.layers.LSTM(64, dropout=0.3),
+                tf.keras.layers.Dense(32, activation="relu"),
+                tf.keras.layers.Dropout(0.4),
+                tf.keras.layers.Dense(1, activation="sigmoid")
+            ])
+
+            # Build layer variables before loading trained weights.
+            lstm_model(tf.constant(["initialize model weights"]), training=False)
+            lstm_model.load_weights(lstm_weights_path)
+            models["lstm_model"] = lstm_model
+
+        except Exception as exc:
+            st.warning(f"LSTM weights/vocabulary could not be loaded: {exc}")
+    else:
+        st.info(
+            "LSTM artifacts not found. Expected "
+            "models/lstm_sentiment.weights.h5 and models/lstm_vocabulary.csv."
+        )
+
     return models
 
 models = load_models()
 BASE_TFIDF, BASE_LR = models['base_tfidf'], models['base_lr']
 NB_VEC, NB_MODEL, HAS_NB = models['nb_vec'], models['nb_model'], models['has_nb']
+LSTM_MODEL = models['lstm_model']
 LLM_AVAILABLE = models['llm_available']
 OPENAI_MODEL = "gpt-4o-mini"
 
@@ -180,8 +227,6 @@ if "pending_review" not in st.session_state:
     st.session_state.pending_review = None
 if "last_sample" not in st.session_state:
     st.session_state.last_sample = ""
-if "last_batch_results" not in st.session_state:
-    st.session_state.last_batch_results = None
 
 # ==============================
 # Helper Functions
@@ -344,54 +389,23 @@ Reply in 2–4 sentences.
     except Exception as e:
         return f"LLM chat error: {e}"
 
+def predict_lstm_sentiment(review: str):
+    """Predict sentiment using the reconstructed trained LSTM."""
+    if LSTM_MODEL is None:
+        return None, None
 
-def get_review_stats(review: str) -> dict:
-    """Return simple, transparent text statistics for a review."""
-    words = re.findall(r"\b[\w']+\b", review.lower())
-    sentences = [x for x in re.split(r"[.!?]+", review) if x.strip()]
-    return {
-        "words": len(words),
-        "characters": len(review),
-        "sentences": len(sentences),
-        "average_word_length": round(
-            sum(len(w) for w in words) / len(words), 1
-        ) if words else 0,
-        "exclamations": review.count("!"),
-        "questions": review.count("?"),
-    }
+    import tensorflow as tf
 
+    started = time.time()
+    prediction = LSTM_MODEL(
+        tf.constant([str(review)], dtype=tf.string), training=False
+    )
+    probability = float(np.asarray(prediction).reshape(-1)[0])
+    latency = time.time() - started
 
-def explain_logistic_prediction(review: str, limit: int = 8):
-    """Show TF-IDF terms with the strongest signed LR contributions."""
-    if BASE_TFIDF is None or BASE_LR is None or not hasattr(BASE_LR, "coef_"):
-        return None
-    try:
-        vector = BASE_TFIDF.transform([review])
-        feature_names = BASE_TFIDF.get_feature_names_out()
-        coefficients = BASE_LR.coef_[0]
-        contributions = vector.multiply(coefficients).toarray().ravel()
-        active = np.flatnonzero(vector.toarray().ravel())
-        ranked = sorted(active, key=lambda i: abs(contributions[i]), reverse=True)[:limit]
-        rows = []
-        for idx in ranked:
-            rows.append({
-                "Term": feature_names[idx],
-                "Contribution": float(contributions[idx]),
-                "Direction": "Positive" if contributions[idx] >= 0 else "Negative"
-            })
-        return pd.DataFrame(rows)
-    except Exception:
-        return None
-
-
-def safe_probability(model, vector):
-    """Return positive-class probability when the model exposes it."""
-    if not hasattr(model, "predict_proba"):
-        return None
-    probabilities = model.predict_proba(vector)[0]
-    classes = list(getattr(model, "classes_", [0, 1]))
-    positive_index = classes.index(1) if 1 in classes else len(probabilities) - 1
-    return float(probabilities[positive_index])
+    label = "POSITIVE" if probability >= 0.5 else "NEGATIVE"
+    confidence = probability if label == "POSITIVE" else 1.0 - probability
+    return label, (probability, confidence, latency)
 
 
 # Sample reviews for quick testing
@@ -412,7 +426,7 @@ with st.sidebar:
     
     page = st.radio(
         "Navigate to:",
-        ["🏠 Dashboard", "📊 Analysis", "💬 Chatbot", "📈 Model Comparison", "📁 Batch Analysis", "🔎 Sentiment Insights", "ℹ️ About"],
+        ["📊 Analysis", "💬 Chatbot", "📈 Model Comparison", "📁 Batch Analysis"],
         label_visibility="collapsed"
     )
     
@@ -432,55 +446,9 @@ with st.sidebar:
 # Main Content
 # ==============================
 
-if page == "🏠 Dashboard":
-    st.markdown('<h1 class="main-header">🎬 Movie Review Intelligence</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="sub-header">A live workspace for sentiment prediction, model comparison and review insights</p>', unsafe_allow_html=True)
-
-    history_df = pd.DataFrame(st.session_state.results)
-    total = len(history_df)
-    if total:
-        positive_count = sum(
-            1 for col in ["baseline_label", "nb_label", "llm_label"]
-            if col in history_df.columns
-            for value in history_df[col].dropna()
-            if value == "POSITIVE"
-        )
-        negative_count = sum(
-            1 for col in ["baseline_label", "nb_label", "llm_label"]
-            if col in history_df.columns
-            for value in history_df[col].dropna()
-            if value == "NEGATIVE"
-        )
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Reviews analyzed", total)
-        c2.metric("Positive model outputs", positive_count)
-        c3.metric("Negative model outputs", negative_count)
-        c4.metric("Average review words", round(history_df["word_count"].mean(), 1))
-        st.subheader("Recent analysis activity")
-        display_cols = [c for c in ["timestamp", "review", "baseline_label", "nb_label", "llm_label"] if c in history_df]
-        st.dataframe(history_df[display_cols].tail(10), use_container_width=True, hide_index=True)
-        st.download_button(
-            "⬇️ Export complete analysis history",
-            history_df.to_csv(index=False),
-            "movie_sentiment_history.csv",
-            "text/csv"
-        )
-    else:
-        st.info("No reviews analyzed in this session yet. Open **Analysis** to run your first prediction.")
-        st.markdown("### What you can do")
-        st.columns(3)[0].info("🔍 Analyze one review with multiple models.")
-        st.columns(3)[1].info("📁 Upload a CSV and score many reviews.")
-        st.columns(3)[2].info("📈 Compare model evaluation metrics.")
-
-    st.subheader("Model availability")
-    status_cols = st.columns(3)
-    status_cols[0].metric("Logistic Regression", "Ready" if BASE_LR is not None else "Not found")
-    status_cols[1].metric("Naive Bayes", "Ready" if HAS_NB else "Not found")
-    status_cols[2].metric("GPT LLM", "Ready" if LLM_AVAILABLE else "API key needed")
-
-elif page == "📊 Analysis":
+if page == "📊 Analysis":
     st.markdown('<h1 class="main-header">🎬 Sentiment Analysis Pro</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="sub-header">Explore movie-review sentiment with classical ML and LLMs</p>', unsafe_allow_html=True)
+    st.markdown('<p class="sub-header">Compare traditional ML, a trained LSTM neural network, and an LLM</p>', unsafe_allow_html=True)
     
     # Handle pending review from history or sample
     if st.session_state.pending_review:
@@ -522,8 +490,8 @@ elif page == "📊 Analysis":
     with col_b:
         selected_models = st.multiselect(
             "📊 Models to Run",
-            ["Baseline", "Naive Bayes", "LLM"],
-            default=["Baseline", "Naive Bayes"]
+            ["Baseline", "Naive Bayes", "LSTM", "LLM"],
+            default=["Baseline", "Naive Bayes", "LSTM"]
         )
     with col_c:
         want_summary = st.checkbox("📝 LLM Explanation", value=False)
@@ -539,6 +507,10 @@ elif page == "📊 Analysis":
                 
                 base_pred = base_prob = None
                 nb_pred = nb_prob = None
+                lstm_pred = None
+                lstm_prob = None
+                lstm_confidence = None
+                lstm_latency = None
                 llm_int = None
                 llm_pred_label = "N/A"
                 llm_info = "Not run"
@@ -548,22 +520,35 @@ elif page == "📊 Analysis":
                     progress_bar.progress(25, text="Running Baseline Model...")
                     if BASE_TFIDF is not None and BASE_LR is not None:
                         X = BASE_TFIDF.transform([text])
-                        base_prob = safe_probability(BASE_LR, X)
+                        base_prob = float(BASE_LR.predict_proba(X)[0, 1])
                         base_pred = "POSITIVE" if base_prob >= 0.5 else "NEGATIVE"
                     else:
                         st.warning("⚠️ Baseline model not found. Run training first.")
                 
-                # Naive Bayes
+                # Naive Bayes Model
                 if "Naive Bayes" in selected_models:
                     progress_bar.progress(50, text="Running Naive Bayes...")
                     if HAS_NB and NB_VEC is not None and NB_MODEL is not None:
                         X_nb = NB_VEC.transform([text])
-                        nb_prob = safe_probability(NB_MODEL, X_nb)
-                        raw = NB_MODEL.predict(X_nb)[0]
-                        nb_pred = "POSITIVE" if raw == 1 else "NEGATIVE"
+                        if hasattr(NB_MODEL, "predict_proba"):
+                            nb_prob = float(NB_MODEL.predict_proba(X_nb)[0, 1])
+                            nb_pred = "POSITIVE" if nb_prob >= 0.5 else "NEGATIVE"
+                        else:
+                            raw = NB_MODEL.predict(X_nb)[0]
+                            nb_pred = "POSITIVE" if raw == 1 else "NEGATIVE"
                     else:
                         st.warning("⚠️ NB proxy not trained. Run training first.")
                 
+                # Trained LSTM neural network
+                if "LSTM" in selected_models:
+                    progress_bar.progress(65, text="Running trained LSTM model...")
+                    if LSTM_MODEL is not None:
+                        lstm_pred, lstm_details = predict_lstm_sentiment(text)
+                        if lstm_details is not None:
+                            lstm_prob, lstm_confidence, lstm_latency = lstm_details
+                    else:
+                        st.warning("LSTM model artifacts not found. Run: python app/train_lstm.py")
+
                 # LLM Model
                 if "LLM" in selected_models:
                     progress_bar.progress(75, text="Running LLM Analysis...")
@@ -576,7 +561,7 @@ elif page == "📊 Analysis":
                 
                 # Display Results in Cards
                 st.markdown("### 🎯 Prediction Results")
-                cols = st.columns(3)
+                cols = st.columns(4)
                 
                 with cols[0]:
                     if base_pred:
@@ -597,6 +582,13 @@ elif page == "📊 Analysis":
                         st.info("❌ Model unavailable")
                 
                 with cols[2]:
+                    if lstm_pred:
+                        css_class = "prediction-positive" if lstm_pred == "POSITIVE" else "prediction-negative"
+                        st.markdown(f'<div class="metric-card" style="background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);"><h3>LSTM (Deep Learning)</h3><div class="{css_class}">{lstm_pred}</div><p>Confidence: {lstm_confidence:.2%}</p><p>Latency: {lstm_latency:.3f}s</p></div>', unsafe_allow_html=True)
+                    elif "LSTM" in selected_models:
+                        st.info("LSTM model unavailable — train it first")
+
+                with cols[3]:
                     if "LLM" in selected_models:
                         css_class = "prediction-positive" if llm_pred_label == "POSITIVE" else "prediction-negative" if llm_pred_label == "NEGATIVE" else ""
                         st.markdown(f'<div class="metric-card" style="background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%);"><h3>LLM (GPT)</h3><div class="{css_class}">{llm_pred_label}</div><p>{llm_info}</p></div>', unsafe_allow_html=True)
@@ -606,7 +598,7 @@ elif page == "📊 Analysis":
                 # Interactive Charts
                 st.markdown("### 📊 Confidence Visualization")
                 
-                if base_prob is not None or nb_prob is not None:
+                if base_prob is not None or nb_prob is not None or lstm_prob is not None:
                     col_chart1, col_chart2 = st.columns(2)
                     
                     with col_chart1:
@@ -635,6 +627,8 @@ elif page == "📊 Analysis":
                             conf_data.append({'Model': 'Baseline', 'Confidence': base_prob, 'Sentiment': base_pred})
                         if nb_prob is not None:
                             conf_data.append({'Model': 'Naive Bayes', 'Confidence': nb_prob, 'Sentiment': nb_pred})
+                        if lstm_prob is not None:
+                            conf_data.append({'Model': 'LSTM', 'Confidence': lstm_prob, 'Sentiment': lstm_pred})
                         
                         if conf_data:
                             df_conf = pd.DataFrame(conf_data)
@@ -674,8 +668,11 @@ elif page == "📊 Analysis":
                     "review": text,
                     "baseline_label": base_pred,
                     "baseline_p_pos": base_prob,
-                    "nb_label": nb_pred,
-                    "nb_p_pos": nb_prob,
+                    "deep_label": nb_pred,
+                    "deep_p_pos": nb_prob,
+                    "lstm_label": lstm_pred,
+                    "lstm_p_positive": lstm_prob,
+                    "lstm_confidence": lstm_confidence,
                     "llm_label": llm_pred_label,
                     "llm_info": llm_info,
                     "llm_method": method,
@@ -698,8 +695,9 @@ elif page == "📊 Analysis":
                 with col_h1:
                     st.text_area("Review", result['review'], height=100, disabled=True, key=f"hist_{i}")
                 with col_h2:
-                    st.metric("Baseline", f"{result['baseline_label']} ({result['baseline_p_pos']:.2%})" if result.get('baseline_p_pos') is not None else "N/A")
-                    st.metric("Naive Bayes", f"{result['nb_label']} ({result['nb_p_pos']:.2%})" if result.get('nb_p_pos') is not None else "N/A")
+                    st.metric("Baseline", f"{result['baseline_label']} ({result['baseline_p_pos']:.2%})" if result['baseline_p_pos'] else "N/A")
+                    st.metric("Naive Bayes", f"{result['deep_label']} ({result['deep_p_pos']:.2%})" if result['deep_p_pos'] else "N/A")
+                    st.metric("LSTM", result.get("lstm_label") or "N/A")
                     st.metric("LLM", result['llm_label'])
                 
                 if st.button("🔄 Load This Review", key=f"load_{i}"):
@@ -781,32 +779,53 @@ elif page == "💬 Chatbot":
 elif page == "📈 Model Comparison":
     st.markdown('<h1 class="main-header">📈 Model Performance</h1>', unsafe_allow_html=True)
     st.markdown('<p class="sub-header">Compare accuracy, precision, recall, and F1-score</p>', unsafe_allow_html=True)
-    st.caption("Use metrics generated from the same test split for a fair comparison. Naive Bayes is a classical ML model, not a deep-learning model.")
     
     metrics = {}
     
     def load_metric_csv(path, model_name):
         if os.path.exists(path):
-            df = pd.read_csv(path)
-            metrics[model_name] = df
+            metrics[model_name] = pd.read_csv(path)
         else:
             metrics[model_name] = None
-    
+
     load_metric_csv("results/baseline_eval.csv", "Baseline (TF-IDF + LR)")
-    load_metric_csv("results/deep_eval.csv", "Naive Bayes (TF-IDF)")
+    load_metric_csv("results/deep_eval.csv", "Naive Bayes")
+    load_metric_csv("results/lstm_eval.csv", "LSTM (trained)")
     load_metric_csv("results/llm_eval_summary.csv", "LLM (GPT)")
-    
+
     rows = []
     for model_name, df_m in metrics.items():
-        if df_m is not None:
-            row = {"Model": model_name}
-            for _, r in df_m.iterrows():
-                m = r["metric"]
-                v = r["value"]
-                if m in ["accuracy", "precision", "recall", "f1"]:
-                    row[m] = v
+        if df_m is None or df_m.empty:
+            continue
+
+        row = {"Model": model_name}
+
+        # Accept both long (metric,value) and wide evaluation CSV formats.
+        if {"metric", "value"}.issubset(df_m.columns):
+            for _, metric_row in df_m.iterrows():
+                metric_name = str(metric_row["metric"]).strip().lower()
+                if metric_name == "f1_score":
+                    metric_name = "f1"
+                if metric_name in ["accuracy", "precision", "recall", "f1"]:
+                    row[metric_name] = pd.to_numeric(
+                        metric_row["value"], errors="coerce"
+                    )
+        else:
+            source_row = df_m.iloc[0]
+            for metric_name in ["accuracy", "precision", "recall"]:
+                if metric_name in df_m.columns:
+                    row[metric_name] = pd.to_numeric(
+                        source_row[metric_name], errors="coerce"
+                    )
+            f1_column = "f1" if "f1" in df_m.columns else "f1_score"
+            if f1_column in df_m.columns:
+                row["f1"] = pd.to_numeric(
+                    source_row[f1_column], errors="coerce"
+                )
+
+        if len(row) > 1:
             rows.append(row)
-    
+
     if rows:
         df_table = pd.DataFrame(rows).set_index("Model")
         
@@ -865,128 +884,45 @@ elif page == "📁 Batch Analysis":
     st.markdown('<h1 class="main-header">📁 Batch Analysis</h1>', unsafe_allow_html=True)
     st.markdown('<p class="sub-header">Analyze multiple reviews at once</p>', unsafe_allow_html=True)
     
-    uploaded_file = st.file_uploader("Upload CSV with reviews", type=["csv"])
-
+    uploaded_file = st.file_uploader("Upload CSV with reviews", type=['csv'])
+    
     if uploaded_file:
-        try:
-            df_batch = pd.read_csv(uploaded_file)
-            if df_batch.empty:
-                st.warning("The uploaded CSV is empty.")
-            else:
-                st.write(f"📊 Found **{len(df_batch):,} rows** and {len(df_batch.columns)} columns.")
-                st.dataframe(df_batch.head(), use_container_width=True)
-                review_col = st.selectbox("Select the column containing reviews", df_batch.columns.tolist())
-                if st.button("🚀 Run Batch Analysis", type="primary"):
-                    valid = df_batch[review_col].dropna().astype(str)
-                    if valid.empty:
-                        st.error("The selected column has no review text.")
-                    elif BASE_TFIDF is None or BASE_LR is None:
-                        st.error("Logistic Regression model files are missing. Train/load the baseline model first.")
+        df_batch = pd.read_csv(uploaded_file)
+        st.write(f"📊 Found {len(df_batch)} reviews")
+        st.dataframe(df_batch.head())
+        
+        review_col = st.selectbox("Select review column", df_batch.columns.tolist())
+        
+        if st.button("🚀 Run Batch Analysis", type="primary"):
+            progress_bar = st.progress(0)
+            results_batch = []
+            
+            for i, review in enumerate(df_batch[review_col]):
+                if pd.notna(review):
+                    # Quick analysis
+                    if BASE_TFIDF is not None and BASE_LR is not None:
+                        X = BASE_TFIDF.transform([str(review)])
+                        prob = float(BASE_LR.predict_proba(X)[0, 1])
+                        pred = "POSITIVE" if prob >= 0.5 else "NEGATIVE"
                     else:
-                        batch_rows = []
-                        progress = st.progress(0, text="Analyzing reviews...")
-                        for i, (original_index, review) in enumerate(valid.items(), start=1):
-                            x_lr = BASE_TFIDF.transform([review])
-                            p_lr = safe_probability(BASE_LR, x_lr)
-                            lr_label = "POSITIVE" if p_lr is not None and p_lr >= 0.5 else "NEGATIVE"
-                            p_nb, nb_label = None, "N/A"
-                            if HAS_NB and NB_VEC is not None and NB_MODEL is not None:
-                                x_nb = NB_VEC.transform([review])
-                                p_nb = safe_probability(NB_MODEL, x_nb)
-                                raw_nb = NB_MODEL.predict(x_nb)[0]
-                                nb_label = "POSITIVE" if raw_nb == 1 else "NEGATIVE"
-                            batch_rows.append({
-                                "row_number": original_index + 1,
-                                "review": review,
-                                "word_count": len(review.split()),
-                                "logistic_regression": lr_label,
-                                "lr_positive_probability": p_lr,
-                                "naive_bayes": nb_label,
-                                "nb_positive_probability": p_nb,
-                                "models_agree": (lr_label == nb_label) if nb_label != "N/A" else None
-                            })
-                            progress.progress(i / len(valid), text=f"Analyzed {i:,} of {len(valid):,}")
-                        progress.empty()
-                        df_results = pd.DataFrame(batch_rows)
-                        st.session_state["last_batch_results"] = df_results
-                        positive_pct = (df_results["logistic_regression"] == "POSITIVE").mean() * 100
-                        k1, k2, k3 = st.columns(3)
-                        k1.metric("Processed reviews", f"{len(df_results):,}")
-                        k2.metric("Positive (Logistic Regression)", f"{positive_pct:.1f}%")
-                        if "models_agree" in df_results and df_results["models_agree"].notna().any():
-                            k3.metric("LR / NB agreement", f"{df_results['models_agree'].mean():.1%}")
-                        st.subheader("Batch sentiment distribution")
-                        counts = df_results["logistic_regression"].value_counts().rename_axis("Sentiment").reset_index(name="Reviews")
-                        fig = px.pie(counts, names="Sentiment", values="Reviews", hole=0.45)
-                        st.plotly_chart(fig, use_container_width=True)
-                        st.subheader("Prediction results")
-                        st.dataframe(df_results, use_container_width=True, hide_index=True)
-                        st.download_button(
-                            "⬇️ Download full batch results",
-                            df_results.to_csv(index=False),
-                            "movie_review_batch_results.csv",
-                            mime="text/csv"
-                        )
-        except Exception as exc:
-            st.error(f"Could not read or analyze this CSV: {exc}")
-
-elif page == "🔎 Sentiment Insights":
-    st.markdown('<h1 class="main-header">🔎 Sentiment Insights</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="sub-header">Explore patterns in the reviews analyzed during this session</p>', unsafe_allow_html=True)
-    if not st.session_state.results:
-        st.info("Analyze some reviews first. Your session results will appear here.")
-    else:
-        insight_df = pd.DataFrame(st.session_state.results)
-        label_column = st.selectbox(
-            "Choose the model whose predictions you want to explore",
-            [c for c in ["baseline_label", "nb_label", "llm_label"] if c in insight_df.columns],
-            format_func=lambda c: {"baseline_label": "Logistic Regression", "nb_label": "Naive Bayes", "llm_label": "GPT LLM"}.get(c, c)
-        )
-        valid_labels = insight_df[label_column].dropna()
-        valid_labels = valid_labels[valid_labels.isin(["POSITIVE", "NEGATIVE"])]
-        if not valid_labels.empty:
-            distribution = valid_labels.value_counts().rename_axis("Sentiment").reset_index(name="Reviews")
-            col1, col2 = st.columns(2)
-            with col1:
-                st.plotly_chart(px.pie(distribution, names="Sentiment", values="Reviews", hole=0.5, title="Sentiment split"), use_container_width=True)
-            with col2:
-                st.plotly_chart(px.bar(distribution, x="Sentiment", y="Reviews", color="Sentiment", title="Review count"), use_container_width=True)
-        # Compare predictions where at least two model labels exist
-        compare_cols = [c for c in ["baseline_label", "nb_label", "llm_label"] if c in insight_df.columns]
-        if len(compare_cols) >= 2:
-            st.subheader("Where models disagree")
-            def agreement_count(row):
-                labels = [row[c] for c in compare_cols if row[c] in ("POSITIVE", "NEGATIVE")]
-                return len(set(labels)) > 1
-            disagreement = insight_df[insight_df.apply(agreement_count, axis=1)]
-            if disagreement.empty:
-                st.success("No disagreements found among the available model predictions in this session.")
-            else:
-                st.warning(f"{len(disagreement)} review(s) received different predictions.")
-                st.dataframe(disagreement[["review"] + compare_cols], use_container_width=True, hide_index=True)
-        st.subheader("Most frequent words")
-        all_text = " ".join(insight_df["review"].dropna().astype(str)).lower()
-        tokens = re.findall(r"\b[a-z]{3,}\b", all_text)
-        stop_words = {"the", "and", "was", "for", "that", "this", "with", "but", "you", "not", "are", "its", "have", "had", "from", "they", "movie", "film", "one", "all", "very", "too", "just", "were", "their", "what", "when", "would", "could"}
-        frequencies = pd.Series([t for t in tokens if t not in stop_words]).value_counts().head(15)
-        if not frequencies.empty:
-            freq_df = frequencies.rename_axis("Word").reset_index(name="Frequency")
-            st.plotly_chart(px.bar(freq_df, x="Frequency", y="Word", orientation="h", title="Common words in analyzed reviews"), use_container_width=True)
-        else:
-            st.info("Not enough text to calculate word frequencies.")
-
-elif page == "ℹ️ About":
-    st.markdown('<h1 class="main-header">ℹ️ About This Project</h1>', unsafe_allow_html=True)
-    st.markdown("### AI-Powered Movie Review Sentiment Analysis")
-    st.write("This application explores how different approaches classify movie reviews as positive or negative. It is designed as an educational model-comparison tool.")
-    st.markdown("#### Models currently supported")
-    st.markdown("""
-    - **Logistic Regression + TF-IDF:** classical supervised machine learning.
-    - **Multinomial Naive Bayes + TF-IDF:** probabilistic classical machine learning (not a deep-learning model).
-    - **GPT LLM:** prompt-based classification using the configured OpenAI model and API key.
-    """)
-    st.warning("Important: Naive Bayes is a classical machine-learning algorithm. Do not describe it as LSTM, CNN, or deep learning in your report.")
-    st.markdown("#### Evaluation notes")
-    st.write("Use the Model Comparison page to view saved evaluation metrics. Compare models on the same held-out test set before drawing conclusions. Prediction confidence values from different model families are not necessarily calibrated or directly comparable.")
-    st.markdown("#### Project limitations")
-    st.write("The current task is binary sentiment classification. Sarcasm, mixed opinions, domain shifts, and ambiguous reviews can cause errors. Batch and dashboard summaries describe the reviews analyzed in this session or uploaded by the user; they are not population-level estimates.")
+                        pred, prob = "N/A", None
+                    
+                    results_batch.append({
+                        'review': review[:100],
+                        'prediction': pred,
+                        'confidence': prob
+                    })
+                
+                progress_bar.progress((i + 1) / len(df_batch))
+            
+            if results_batch:
+                df_results = pd.DataFrame(results_batch)
+                st.success("✅ Batch analysis complete!")
+                st.dataframe(df_results)
+                
+                st.download_button(
+                    "⬇️ Download Results",
+                    df_results.to_csv(index=False),
+                    "batch_analysis_results.csv",
+                    mime="text/csv"
+                )
