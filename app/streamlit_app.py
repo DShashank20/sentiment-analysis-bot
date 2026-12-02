@@ -424,8 +424,8 @@ if page == "📊 Analysis":
     with col_b:
         selected_models = st.multiselect(
             "📊 Models to Run",
-            ["Baseline", "Deep (NB)", "LLM"],
-            default=["Baseline", "Deep (NB)"]
+            ["Baseline", "Naive Bayes", "LLM"],
+            default=["Baseline", "Naive Bayes"]
         )
     with col_c:
         want_summary = st.checkbox("📝 LLM Explanation", value=False)
@@ -456,8 +456,8 @@ if page == "📊 Analysis":
                         st.warning("⚠️ Baseline model not found. Run training first.")
                 
                 # Deep Model
-                if "Deep (NB)" in selected_models:
-                    progress_bar.progress(50, text="Running Deep Model...")
+                if "Naive Bayes" in selected_models:
+                    progress_bar.progress(50, text="Running Naive Bayes...")
                     if HAS_NB and NB_VEC is not None and NB_MODEL is not None:
                         X_nb = NB_VEC.transform([text])
                         if hasattr(NB_MODEL, "predict_proba"):
@@ -493,12 +493,12 @@ if page == "📊 Analysis":
                         st.info("❌ Model unavailable")
                 
                 with cols[1]:
-                    if "Deep (NB)" in selected_models and nb_pred:
+                    if "Naive Bayes" in selected_models and nb_pred:
                         css_class = "prediction-positive" if nb_pred == "POSITIVE" else "prediction-negative"
                         st.markdown(f'<div class="metric-card" style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);"><h3>Deep (NB)</h3><div class="{css_class}">{nb_pred}</div><p>Confidence: {nb_prob:.2%}</p></div>', unsafe_allow_html=True)
                         if 0.45 <= nb_prob <= 0.55:
                             st.warning("⚠️ Low confidence")
-                    elif "Deep (NB)" in selected_models:
+                    elif "Naive Bayes" in selected_models:
                         st.info("❌ Model unavailable")
                 
                 with cols[2]:
@@ -539,7 +539,7 @@ if page == "📊 Analysis":
                         if base_prob is not None:
                             conf_data.append({'Model': 'Baseline', 'Confidence': base_prob, 'Sentiment': base_pred})
                         if nb_prob is not None:
-                            conf_data.append({'Model': 'Deep (NB)', 'Confidence': nb_prob, 'Sentiment': nb_pred})
+                            conf_data.append({'Model': 'Naive Bayes', 'Confidence': nb_prob, 'Sentiment': nb_pred})
                         
                         if conf_data:
                             df_conf = pd.DataFrame(conf_data)
@@ -555,7 +555,7 @@ if page == "📊 Analysis":
                     fig_radar = go.Figure()
                     fig_radar.add_trace(go.Scatterpolar(
                         r=[base_prob, nb_prob, llm_int if llm_int is not None else 0.5],
-                        theta=['Baseline', 'Deep (NB)', 'LLM'],
+                        theta=['Baseline', 'Naive Bayes', 'LLM'],
                         fill='toself',
                         name='Positive Probability',
                         line=dict(color='#4CAF50', width=3)
@@ -604,7 +604,7 @@ if page == "📊 Analysis":
                     st.text_area("Review", result['review'], height=100, disabled=True, key=f"hist_{i}")
                 with col_h2:
                     st.metric("Baseline", f"{result['baseline_label']} ({result['baseline_p_pos']:.2%})" if result['baseline_p_pos'] else "N/A")
-                    st.metric("Deep", f"{result['deep_label']} ({result['deep_p_pos']:.2%})" if result['deep_p_pos'] else "N/A")
+                    st.metric("Naive Bayes", f"{result['deep_label']} ({result['deep_p_pos']:.2%})" if result['deep_p_pos'] else "N/A")
                     st.metric("LLM", result['llm_label'])
                 
                 if st.button("🔄 Load This Review", key=f"load_{i}"):
@@ -697,7 +697,7 @@ elif page == "📈 Model Comparison":
             metrics[model_name] = None
     
     load_metric_csv("results/baseline_eval.csv", "Baseline (TF-IDF + LR)")
-    load_metric_csv("results/deep_eval.csv", "Deep Model (NB Proxy)")
+    load_metric_csv("results/deep_eval.csv", "Naive Bayes")
     load_metric_csv("results/llm_eval_summary.csv", "LLM (GPT)")
     
     rows = []
