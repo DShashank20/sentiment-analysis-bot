@@ -455,7 +455,7 @@ if page == "📊 Analysis":
                     else:
                         st.warning("⚠️ Baseline model not found. Run training first.")
                 
-                # Deep Model
+                # Naive Bayes Model
                 if "Naive Bayes" in selected_models:
                     progress_bar.progress(50, text="Running Naive Bayes...")
                     if HAS_NB and NB_VEC is not None and NB_MODEL is not None:
@@ -495,7 +495,7 @@ if page == "📊 Analysis":
                 with cols[1]:
                     if "Naive Bayes" in selected_models and nb_pred:
                         css_class = "prediction-positive" if nb_pred == "POSITIVE" else "prediction-negative"
-                        st.markdown(f'<div class="metric-card" style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);"><h3>Deep (NB)</h3><div class="{css_class}">{nb_pred}</div><p>Confidence: {nb_prob:.2%}</p></div>', unsafe_allow_html=True)
+                        st.markdown(f'<div class="metric-card" style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);"><h3>Naive Bayes</h3><div class="{css_class}">{nb_pred}</div><p>Confidence: {nb_prob:.2%}</p></div>', unsafe_allow_html=True)
                         if 0.45 <= nb_prob <= 0.55:
                             st.warning("⚠️ Low confidence")
                     elif "Naive Bayes" in selected_models:
