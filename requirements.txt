@@ -7,3 +7,4 @@ openai
 python-dotenv
 plotly
 matplotlib
+tensorflow==2.22.0
